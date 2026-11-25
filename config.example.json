@@ -1,0 +1,13 @@
+{
+  "host": "127.0.0.1",
+  "port": 18792,
+  "public_url": "https://mcp.example.invalid",
+  "workspaces": [
+    {
+      "id": "demo-project",
+      "path": "/absolute/path/to/approved-project",
+      "access": "read_only",
+      "terminal": false
+    }
+  ]
+}
