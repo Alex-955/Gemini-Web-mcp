@@ -81,7 +81,7 @@ def main() -> int:
         "temporary_runtime_removed": True,
         "native_stdio_capabilities": [
             "list_workspaces", "list_directory", "read_file", "write_file", "create_directory",
-            "find_files", "search_text", "edit_file", "delete_file", "inspect_notes", "read_files_batch",
+            "find_files", "search_text", "edit_file", "preview_edit_file", "delete_file", "inspect_notes", "read_files_batch",
         ],
         "native_terminal_available": False,
         "independent_http_terminal_limitations": ["network disabled", "posix_spawn disabled; some npm/Node subprocess workflows fail"],

@@ -48,7 +48,7 @@ Use the receipt's `command` in the client's stdio MCP settings and name the conn
 
 ## MCP tools
 
-Authorized accounts can discover 15 HTTP tools. Stdio registers the 11 file tools. Workspace grants govern each invocation.
+Authorized accounts can discover 16 HTTP tools. Stdio registers the 12 file tools. Workspace grants govern each invocation.
 
 | Tool | HTTP | Stdio | Operation |
 | --- | --- | --- | --- |
@@ -61,12 +61,15 @@ Authorized accounts can discover 15 HTTP tools. Stdio registers the 11 file tool
 | `read_files_batch` | ✓ | ✓ | Read up to 20 files at a time |
 | `create_directory` | ✓ | ✓ | Create a directory under an existing parent |
 | `write_file` | ✓ | ✓ | Create text or overwrite using a known SHA-256 |
-| `edit_file` | ✓ | ✓ | Replace matching text after verifying SHA-256 |
+| `preview_edit_file` | ✓ | ✓ | Preview exact replacements without writing and return the original and resulting SHA-256 |
+| `edit_file` | ✓ | ✓ | Commit one or multiple exact replacements in one file atomically after verifying SHA-256 |
 | `delete_file` | ✓ | ✓ | Delete a matching regular file after verifying SHA-256 |
 | `git_status` | ✓ | — | Show branch and changes in a supported repository |
 | `git_diff` | ✓ | — | Show staged or unstaged changes |
 | `git_log` | ✓ | — | Show recent commits |
 | `run_terminal` | ✓ | — | Run a bounded command in an explicitly enabled writable directory |
+
+You can submit up to 32 replacements in one file. Call `preview_edit_file` to review the changes, then pass the same `replacements` and the original `sha256` as `expected_sha256` to `edit_file`. Each match must be unique and non-overlapping in the original file. Applying the edit requires workspace write access and follows the client's write confirmation policy.
 
 ## Manage workspaces locally
 

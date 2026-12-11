@@ -16,6 +16,7 @@ from pathlib import Path
 import stat
 import sys
 import threading
+from typing import Annotated
 import unicodedata
 from urllib.parse import urlsplit
 
@@ -27,14 +28,14 @@ from fastmcp.server.auth import AuthContext, AuthProvider
 from fastmcp.server.middleware import AuthMiddleware
 from key_value.aio.stores.filetree import FileTreeStore
 from key_value.aio.wrappers.encryption import FernetEncryptionWrapper
-from pydantic import AnyUrl, ValidationError
+from pydantic import AnyUrl, BaseModel, ConfigDict, Field, ValidationError
 import uvicorn
 
 from .config import (PRODUCT_NAME, Settings, load_settings, require_external_control_plane,
                      require_macos_seatbelt)
 from .remote_auth import StableGoogleProvider, _append_auth_audit
 from .rpc_audit import RPCAuditMiddleware
-from .worker import MAX_FILE_BYTES, PROTECTED_NAMES, parts
+from .worker import MAX_EDIT_REPLACEMENTS, MAX_FILE_BYTES, PROTECTED_NAMES, parts
 
 
 MAX_OWNERS = 5
@@ -49,6 +50,15 @@ _REQUIRED_AUTH_FIELDS = frozenset({
     "client_id", "client_secret", "owner_sub", "signing_key", "storage_key", "allowed_client_redirect_uris",
 })
 _AUTH_FIELDS = _REQUIRED_AUTH_FIELDS | {"extra_owner_subs"}
+
+
+class EditReplacement(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    old_text: str
+    new_text: str
+
+
+type EditBatch = Annotated[list[EditReplacement], Field(min_length=1, max_length=MAX_EDIT_REPLACEMENTS)]
 
 
 def validate_callbacks(values: object, *, max_count: int = 6) -> list[str]:
@@ -237,11 +247,32 @@ def _create_workspace_server(settings: Settings, provider: AuthProvider | None, 
         return await filesystem(workspace, "write", path, text=text, expected_sha256=expected_sha256)
 
     @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False})
-    async def edit_file(workspace: str, path: str, expected_sha256: str, old_text: str, new_text: str,
-                        replace_all: bool = False) -> dict:
-        """Replace exact text atomically using the current whole-file sha256. By default only a unique match is allowed."""
+    async def edit_file(workspace: str, path: str, expected_sha256: str, old_text: str | None = None,
+                        new_text: str | None = None, replace_all: bool = False,
+                        replacements: EditBatch | None = None) -> dict:
+        """Atomically replace exact text using the current or previewed whole-file SHA-256.
+
+        Supply old_text/new_text for a single edit, or replacements for a batch. Each batch match
+        must be unique and non-overlapping in the original file. replace_all applies to a single edit.
+        """
         return await filesystem(workspace, "edit", path, expected_sha256=expected_sha256,
-                                old_text=old_text, new_text=new_text, replace_all=replace_all)
+                                old_text=old_text, new_text=new_text, replace_all=replace_all,
+                                replacements=[item.model_dump() for item in replacements]
+                                if replacements is not None else None)
+
+    @mcp.tool(annotations={"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False})
+    async def preview_edit_file(workspace: str, path: str, expected_sha256: str | None = None,
+                                old_text: str | None = None, new_text: str | None = None,
+                                replace_all: bool = False, replacements: EditBatch | None = None) -> dict:
+        """Show matching lines, before/after excerpts and SHA-256 values without saving the file.
+
+        Accepts the same replacement arguments as edit_file. Use the returned sha256 as
+        expected_sha256 to apply the previewed edits.
+        """
+        return await filesystem(workspace, "preview_edit", path, expected_sha256=expected_sha256,
+                                old_text=old_text, new_text=new_text, replace_all=replace_all,
+                                replacements=[item.model_dump() for item in replacements]
+                                if replacements is not None else None)
 
     @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False})
     async def delete_file(workspace: str, path: str, expected_sha256: str) -> dict:

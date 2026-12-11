@@ -559,6 +559,66 @@ def test_edit_replace_all_counts_actual_replacements_and_enforces_size(tmp_path,
         })
 
 
+def test_preview_and_batch_use_same_original_utf8_bytes(tmp_path):
+    from gemini_local_mcp.worker import operate
+
+    path = tmp_path / "edit.txt"
+    original = "标题\r\n状态\r\n".encode()
+    updated = "状态\r\n完成\r\n".encode()
+    path.write_bytes(original)
+    digest = hashlib.sha256(original).hexdigest()
+    result_digest = hashlib.sha256(updated).hexdigest()
+    replacements = [{"old_text": "状态", "new_text": "完成"}, {"old_text": "标题", "new_text": "状态"}]
+    request = {"path": path.name, "replacements": replacements}
+    preview = operate(tmp_path, {**request, "action": "preview_edit"})
+    assert preview == {"sha256": digest, "result_sha256": result_digest, "replacements": 2,
+                       "changes": [
+                           {"line": 1, "old_text": "标题", "new_text": "状态", "truncated": False},
+                           {"line": 2, "old_text": "状态", "new_text": "完成", "truncated": False},
+                       ], "truncated": False}
+    assert path.read_bytes() == original
+    result = operate(tmp_path, {**request, "action": "edit", "expected_sha256": preview["sha256"]})
+    assert result == {"sha256": result_digest, "replacements": 2}
+    assert path.read_bytes() == updated
+    for action in ("preview_edit", "edit"):
+        with pytest.raises(ValueError, match="file changed"):
+            operate(tmp_path, {**request, "action": action, "expected_sha256": digest})
+    assert path.read_bytes() == updated
+
+
+@pytest.mark.parametrize(("other", "error"), [
+    ("cd", "overlap"), ("missing", "exactly once"), ("repeat", "exactly once")
+])
+def test_conflicting_batches_do_not_write(tmp_path, other, error):
+    from gemini_local_mcp.worker import operate
+
+    path = tmp_path / "edit.txt"
+    original = b"abcd repeat repeat"
+    path.write_bytes(original)
+    request = {
+        "path": path.name, "expected_sha256": hashlib.sha256(original).hexdigest(),
+        "replacements": [{"old_text": "abc", "new_text": "first"}, {"old_text": other, "new_text": "second"}],
+    }
+    for action in ("preview_edit", "edit"):
+        with pytest.raises(ValueError, match=error):
+            operate(tmp_path, {**request, "action": action})
+    assert path.read_bytes() == original
+
+
+def test_preview_bounds_output_for_many_or_long_matches(tmp_path):
+    from gemini_local_mcp.worker import operate
+
+    path = tmp_path / "edit.txt"
+    original = b"word\n" * 30
+    path.write_bytes(original)
+    preview = operate(tmp_path, {"action": "preview_edit", "path": path.name, "old_text": "word",
+                                 "new_text": "a" * 300, "replace_all": True})
+    assert preview["replacements"] == 30 and preview["truncated"]
+    assert len(preview["changes"]) == 20
+    assert len(preview["changes"][0]["new_text"]) == 240 and preview["changes"][0]["truncated"]
+    assert path.read_bytes() == original
+
+
 def test_delete_requires_digest_and_rejects_directories_links_and_protected_files(tmp_path):
     from gemini_local_mcp.worker import operate
 

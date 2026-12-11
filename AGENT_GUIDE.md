@@ -43,7 +43,7 @@
    python3 scripts/local_validate.py
    ```
 
-   检查匿名 HTTP 拒绝、非白名单账号拒绝、OAuth 元数据、DCR、PKCE、令牌刷新和撤销。用合成文件检查 HTTP 15 个和 stdio 11 个工具、最小授权、越界拒绝、凭证路径拒绝和哈希写入保护。
+   检查匿名 HTTP 拒绝、非白名单账号拒绝、OAuth 元数据、DCR、PKCE、令牌刷新和撤销。用合成文件检查 HTTP 16 个和 stdio 12 个工具、最小授权、越界拒绝、凭证路径拒绝和哈希写入保护。
 
 2. 选择公网入口。默认路径按 [远程参考](docs/REMOTE_SETUP.md) 准备 macOS 运行目录以及 Linux VPS 的 Nginx、ACME 和受限 SSH 配置。先核对指纹和站点文件，再部署临时的 HTTP-01 站点、签发 HTTPS 证书、替换为正式站点，并检查 `nginx -t` 和 `sshd -t`。先启动隧道，再处理 OAuth。
 

@@ -107,9 +107,13 @@ async def test_real_http_authentication_protocol_and_workspace_operations(tmp_pa
         assert {t["name"] for t in tools} == {
             "list_workspaces", "list_directory", "read_file", "write_file", "create_directory",
             "find_files", "search_text", "edit_file", "delete_file", "run_terminal",
-            "git_status", "git_diff", "git_log", "inspect_notes", "read_files_batch",
+            "git_status", "git_diff", "git_log", "inspect_notes", "read_files_batch", "preview_edit_file",
         }
-        assert next(t for t in tools if t["name"] == "write_file")["annotations"]["destructiveHint"] is True
+        annotations = {tool["name"]: tool["annotations"] for tool in tools}
+        for name in ("write_file", "edit_file"):
+            assert annotations[name]["destructiveHint"] is True and annotations[name]["readOnlyHint"] is False
+        assert annotations["preview_edit_file"]["readOnlyHint"] is True
+        assert annotations["preview_edit_file"]["destructiveHint"] is False
         stranger = await rpc(client, signed(key, subject="other-owner"), "tools/list")
         assert stranger.json()["result"]["tools"] == []
         denied_call = await rpc(client, signed(key, subject="other-owner"), "tools/call", {"name": "list_workspaces", "arguments": {}})
@@ -148,11 +152,20 @@ async def test_readonly_grant_cannot_write_or_run_terminal(tmp_path):
     settings = parse_settings({"host": "127.0.0.1", "port": 18792, "public_url": "https://mcp.example.invalid",
                                "workspaces": [{"id": "reference", "path": str(tmp_path), "access": "read_only", "terminal": False}]})
     async with serve(settings) as (client, key):
+        preview = tool_value(await rpc(client, signed(key), "tools/call", {
+            "name": "preview_edit_file", "arguments": {
+                "workspace": "reference", "path": "existing.txt", "old_text": "untouched", "new_text": "previewed",
+            }
+        }))
+        assert preview["sha256"] == digest and preview["replacements"] == 1
+        assert preview["result_sha256"] == sha256(b"previewed").hexdigest()
         for name, arguments in [
             ("write_file", {"path": "x", "text": "blocked"}),
             ("run_terminal", {"argv": ["/usr/bin/true"]}),
             ("edit_file", {"path": "existing.txt", "old_text": "untouched", "new_text": "blocked",
                            "expected_sha256": digest}),
+            ("edit_file", {"path": "existing.txt", "expected_sha256": digest,
+                           "replacements": [{"old_text": "untouched", "new_text": "blocked"}]}),
             ("delete_file", {"path": "existing.txt", "expected_sha256": digest}),
         ]:
             response = await rpc(client, signed(key), "tools/call", {"name": name, "arguments": {"workspace": "reference", **arguments}})
@@ -202,6 +215,13 @@ async def test_new_tools_over_real_loopback_with_temporary_git_repository(tmp_pa
         edited = await call("edit_file", path="work.txt", old_text="Needle", new_text="Changed",
                             expected_sha256=read["sha256"])
         assert edited["replacements"] == 1 and (tmp_path / "work.txt").read_text() == "first\nChanged\nlast\n"
+        replacements = [{"old_text": "first", "new_text": "start"}, {"old_text": "last", "new_text": "end"}]
+        preview = await call("preview_edit_file", path="work.txt", replacements=replacements,
+                             expected_sha256=edited["sha256"])
+        assert work_file.read_text() == "first\nChanged\nlast\n"
+        edited = await call("edit_file", path="work.txt", replacements=replacements, expected_sha256=preview["sha256"])
+        assert edited["replacements"] == 2 and edited["sha256"] == preview["result_sha256"]
+        assert work_file.read_text() == "start\nChanged\nend\n"
         status = await call("git_status")
         assert status["branch"] and {row["path"] for row in status["changes"]} == {"work.txt", "book.md"}
         diff = await call("git_diff", path="work.txt")
