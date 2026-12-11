@@ -268,7 +268,7 @@ def test_both_configured_owners_can_call_http_tools_but_a_stranger_cannot(tmp_pa
                 assert not tools
                 assert result.get("error") or result.get("result", {}).get("isError")
             else:
-                assert len(tools) == 15
+                assert len(tools) == 16
                 assert not result["result"].get("isError")
                 assert result["result"]["structuredContent"]["workspaces"] == [
                     {"id": "test", "access": "read_write", "terminal": True},

@@ -43,7 +43,7 @@ Give your agent this guide and the repository. Verify the setup with synthetic f
    python3 scripts/local_validate.py
    ```
 
-   Verify that anonymous requests and unapproved accounts are denied. Check OAuth metadata, DCR, PKCE, refresh, and revocation. Exercise the 15 HTTP tools and 11 stdio tools with synthetic files. Confirm least-privilege grants, credential and path denial, and hash checks for writes.
+   Verify that anonymous requests and unapproved accounts are denied. Check OAuth metadata, DCR, PKCE, refresh, and revocation. Exercise the 16 HTTP tools and 12 stdio tools with synthetic files. Confirm least-privilege grants, credential and path denial, and hash checks for writes.
 
 2. Choose the public ingress. For the packaged VPS route, use the [remote technical reference](docs/REMOTE_SETUP.md) to prepare the macOS runtime and the Linux VPS's Nginx, ACME, and restricted SSH files. Verify the host key and proposed sites, install the temporary HTTP-01 site, obtain the HTTPS certificate, and switch to the final site. Run `nginx -t` and `sshd -t` before reloading. Start the tunnel before OAuth setup.
 

@@ -6,6 +6,7 @@ Synthetic tests never read real personal secrets. Host users remain trusted.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import contextlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -14,6 +15,7 @@ import fcntl
 import heapq
 import hashlib
 import codecs
+from itertools import accumulate
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -25,6 +27,9 @@ import threading
 import time
 
 MAX_FILE_BYTES = 262144
+MAX_EDIT_REPLACEMENTS = 32
+MAX_PREVIEW_CHANGES = 20
+MAX_PREVIEW_TEXT_CHARS = 240
 MAX_RANGED_FILE_BYTES = 2 * 1024 * 1024
 MAX_BATCH_TEXT_BYTES = 200 * 1024
 MAX_NOTES_OUTPUT_BYTES = 64 * 1024
@@ -292,57 +297,99 @@ def read_ranged_at(parent: int, name: str, request: dict,
         os.close(fd)
 
 
-def _count_overlapping(text: str, needle: str, budget: OperationBudget) -> int:
-    count = 0
-    offset = 0
-    while True:
-        budget.check()
-        found = text.find(needle, offset)
-        if found < 0:
-            return count
-        count += 1
-        offset = found + 1
-
-
-def edit_at(parent: int, name: str, request: dict, budget: OperationBudget) -> dict:
-    expected = request.get("expected_sha256")
-    old_text = request.get("old_text")
-    new_text = request.get("new_text")
+def _plan_edits(text: str, size: int, request: dict, budget: OperationBudget) -> list[tuple[int, int, str]]:
+    replacements = request.get("replacements")
     replace_all = request.get("replace_all", False)
-    if not isinstance(expected, str) or not expected:
-        raise ValueError("expected_sha256 must be a non-empty string")
-    if not isinstance(old_text, str) or not old_text:
-        raise ValueError("old_text must be a non-empty string")
-    if not isinstance(new_text, str):
-        raise ValueError("new_text must be a string")
     if type(replace_all) is not bool:
         raise ValueError("replace_all must be a boolean")
-    old_bytes = old_text.encode("utf-8")
-    new_bytes = new_text.encode("utf-8")
-    if len(old_bytes) > MAX_FILE_BYTES or len(new_bytes) > MAX_FILE_BYTES:
-        raise ValueError("replacement text exceeds the file size limit")
+    if replacements is None:
+        replacements = [{"old_text": request.get("old_text"), "new_text": request.get("new_text")}]
+    else:
+        if request.get("old_text") is not None or request.get("new_text") is not None or replace_all:
+            raise ValueError("use either replacements or old_text/new_text with optional replace_all")
+        if not isinstance(replacements, list) or not 1 <= len(replacements) <= MAX_EDIT_REPLACEMENTS:
+            raise ValueError(f"replacements must contain 1 to {MAX_EDIT_REPLACEMENTS} edits")
 
-    data, _ = read_at(parent, name, budget)
-    if hashlib.sha256(data).hexdigest() != expected:
+    spans = []
+    for replacement in replacements:
+        budget.check()
+        if not isinstance(replacement, dict) or set(replacement) != {"old_text", "new_text"}:
+            raise ValueError("each replacement requires old_text and new_text")
+        old_text, new_text = replacement["old_text"], replacement["new_text"]
+        if not isinstance(old_text, str) or not old_text:
+            raise ValueError("old_text must be a non-empty string")
+        if not isinstance(new_text, str):
+            raise ValueError("new_text must be a string")
+        old_size = len(old_text.encode("utf-8"))
+        new_size = len(new_text.encode("utf-8"))
+        if max(old_size, new_size) > MAX_FILE_BYTES:
+            raise ValueError("replacement text exceeds the file size limit")
+
+        start = text.find(old_text)
+        if replace_all:
+            if start < 0:
+                raise ValueError("old_text was not found")
+            while start >= 0:
+                budget.check()
+                end = start + len(old_text)
+                spans.append((start, end, new_text))
+                size += new_size - old_size
+                start = text.find(old_text, end)
+        else:
+            if start < 0 or text.find(old_text, start + 1) >= 0:
+                raise ValueError("old_text must occur exactly once unless replace_all is true")
+            spans.append((start, start + len(old_text), new_text))
+            size += new_size - old_size
+
+    if size > MAX_FILE_BYTES:
+        raise ValueError("edited file exceeds the size limit")
+    spans.sort()
+    return spans
+
+
+def _preview_edits(text: str, updated: str, digest: str, spans: list[tuple[int, int, str]]) -> dict:
+    line_ends = list(accumulate(len(line) for line in text.splitlines(keepends=True)))
+    changes = []
+    for start, end, replacement in spans[:MAX_PREVIEW_CHANGES]:
+        changes.append({
+            "line": bisect_right(line_ends, start) + 1,
+            "old_text": text[start:min(end, start + MAX_PREVIEW_TEXT_CHARS)],
+            "new_text": replacement[:MAX_PREVIEW_TEXT_CHARS],
+            "truncated": max(end - start, len(replacement)) > MAX_PREVIEW_TEXT_CHARS,
+        })
+    return {
+        "sha256": digest,
+        "result_sha256": hashlib.sha256(updated.encode("utf-8")).hexdigest(),
+        "replacements": len(spans),
+        "changes": changes,
+        "truncated": len(spans) > MAX_PREVIEW_CHANGES or any(change["truncated"] for change in changes),
+    }
+
+
+def edit_at(parent: int, name: str, request: dict, budget: OperationBudget, *, preview: bool = False) -> dict:
+    expected = request.get("expected_sha256")
+    if not (preview and expected is None) and (not isinstance(expected, str) or not expected):
+        raise ValueError("expected_sha256 must be a non-empty string")
+    data, _, digest, _ = _read_at_limited(parent, name, budget, MAX_FILE_BYTES)
+    if expected is not None and digest != expected:
         raise ValueError("file changed; read the current file before editing")
     text = data.decode("utf-8")
-    if replace_all:
-        replacements = text.count(old_text)
-        if replacements == 0:
-            raise ValueError("old_text was not found")
-    else:
-        occurrences = _count_overlapping(text, old_text, budget)
-        if occurrences != 1:
-            raise ValueError("old_text must occur exactly once unless replace_all is true")
-        replacements = 1
-
-    output_size = len(data) - replacements * len(old_bytes) + replacements * len(new_bytes)
-    if output_size > MAX_FILE_BYTES:
-        raise ValueError("edited file exceeds the size limit")
+    spans = _plan_edits(text, len(data), request, budget)
+    parts_after_edits = []
+    offset = 0
+    for start, end, replacement in spans:
+        budget.check()
+        if start < offset:
+            raise ValueError("replacements overlap in the original file")
+        parts_after_edits.extend((text[offset:start], replacement))
+        offset = end
+    parts_after_edits.append(text[offset:])
+    updated = "".join(parts_after_edits)
     budget.check()
-    updated = text.replace(old_text, new_text, -1 if replace_all else 1)
+    if preview:
+        return _preview_edits(text, updated, digest, spans)
     result = write_at(parent, name, {"text": updated, "expected_sha256": expected}, budget)
-    return {"sha256": result["sha256"], "replacements": replacements}
+    return {"sha256": result["sha256"], "replacements": len(spans)}
 
 
 def delete_at(parent: int, name: str, expected: str, budget: OperationBudget) -> dict:
@@ -1186,6 +1233,8 @@ def _operate(root: Path, request: dict, *, acquire_lock: bool,
                 return write_at(parent, name, request, budget)
             if action == "edit":
                 return edit_at(parent, name, request, budget)
+            if action == "preview_edit":
+                return edit_at(parent, name, request, budget, preview=True)
             if action == "delete":
                 return delete_at(parent, name, request.get("expected_sha256"), budget)
             raise ValueError("unknown filesystem action")

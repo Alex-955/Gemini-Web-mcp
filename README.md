@@ -48,7 +48,7 @@ python3 scripts/install_local.py \
 
 ## MCP 工具
 
-有权限的账号可以发现 HTTP 的 15 个工具。stdio 注册其中 11 个文件工具。具体调用须满足工作区权限。
+有权限的账号可以发现 HTTP 的 16 个工具。stdio 注册其中 12 个文件工具。具体调用须满足工作区权限。
 
 | 工具 | HTTP | stdio | 用途 |
 | --- | --- | --- | --- |
@@ -61,12 +61,15 @@ python3 scripts/install_local.py \
 | `read_files_batch` | ✓ | ✓ | 批量读取，最多 20 个文件 |
 | `create_directory` | ✓ | ✓ | 在已存在的父目录下新建目录 |
 | `write_file` | ✓ | ✓ | 创建文本或按已知 SHA-256 覆盖 |
-| `edit_file` | ✓ | ✓ | 校验 SHA-256 后替换匹配文本 |
+| `preview_edit_file` | ✓ | ✓ | 只读预览精确替换，返回原文件和预期结果的 SHA-256 |
+| `edit_file` | ✓ | ✓ | 校验 SHA-256 后，一次原子写入单处或同一文件的多处精确替换 |
 | `delete_file` | ✓ | ✓ | 校验 SHA-256 后删除匹配的普通文件 |
 | `git_status` | ✓ | — | 查看受支持仓库的分支和变更 |
 | `git_diff` | ✓ | — | 查看暂存或未暂存的差异 |
 | `git_log` | ✓ | — | 查看近期提交 |
 | `run_terminal` | ✓ | — | 在显式授权的可写目录运行受限命令 |
+
+同一文件可以提交最多 32 处替换。先调用 `preview_edit_file` 查看改动，再把同一组 `replacements` 和原文件 `sha256` 作为 `expected_sha256` 交给 `edit_file`。每处原文必须在原文件中唯一匹配且互不重叠。提交须有目录写权限，并遵循客户端的写入确认。
 
 ## 在本机管理工作区
 

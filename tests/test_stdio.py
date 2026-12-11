@@ -50,6 +50,7 @@ async def test_installed_native_launcher_real_stdio_and_sandbox(tmp_path):
         assert {t.name for t in tools} == {
             "list_workspaces", "list_directory", "read_file", "write_file", "create_directory",
             "find_files", "search_text", "edit_file", "delete_file", "inspect_notes", "read_files_batch",
+            "preview_edit_file",
         }
         scope = await client.call_tool("list_workspaces")
         assert [w["id"] for w in scope.data["workspaces"]] == ["demo-project"]
@@ -77,6 +78,19 @@ async def test_installed_native_launcher_real_stdio_and_sandbox(tmp_path):
             "old_text": "stdio", "new_text": "updated", "expected_sha256": read.data["sha256"]})
         assert edited.data["replacements"] == 1
         assert Path(probe, "src/test.txt").read_text() == "synthetic updated"
+        replacements = [{"old_text": "synthetic", "new_text": "sample"},
+                        {"old_text": "updated", "new_text": "reviewed"}]
+        preview = await client.call_tool("preview_edit_file", {
+            "workspace": "demo-project", "path": file, "replacements": replacements,
+        })
+        assert preview.data["sha256"] == edited.data["sha256"]
+        assert Path(probe, "src/test.txt").read_text() == "synthetic updated"
+        edited = await client.call_tool("edit_file", {
+            "workspace": "demo-project", "path": file, "replacements": replacements,
+            "expected_sha256": preview.data["sha256"],
+        })
+        assert edited.data["replacements"] == 2 and edited.data["sha256"] == preview.data["result_sha256"]
+        assert Path(probe, "src/test.txt").read_text() == "sample reviewed"
         deleted = await client.call_tool("delete_file", {"workspace": "demo-project", "path": file,
             "expected_sha256": edited.data["sha256"]})
         assert deleted.data == {"deleted": True}
@@ -99,7 +113,7 @@ async def test_installed_native_launcher_real_stdio_and_sandbox(tmp_path):
     async with Client(client_sandbox, mode="legacy", timeout=30) as client:
         # The very same outer policy rejects another sandbox, but pure file
         # operations need no new policy and retain the client's own denial.
-        assert len(await client.list_tools()) == 11
+        assert len(await client.list_tools()) == 12
         assert (await client.call_tool("read_file", {"workspace": "demo-project", "path": "readme.md"})).data["text"]
         assert (await client.call_tool("list_directory", {"workspace": "demo-project", "path": "."})).data["entries"]
         await client.call_tool("write_file", {"workspace": "demo-project", "path": relative + "/allowed.txt", "text": "SYNTHETIC ALLOWED"})
