@@ -41,9 +41,10 @@ def _is_protected_path(path: str) -> bool:
     return any(worker.protected_name(part) for part in path.split("/"))
 
 
-def _run(root: Path, args: list[str]) -> dict:
+def _run(root: Path, args: list[str], *, exclude_node_modules: bool) -> dict:
     result = sandbox.run_git_command(
         root, args, timeout_seconds=15, max_output_bytes=MAX_GIT_OUTPUT_BYTES,
+        exclude_node_modules=exclude_node_modules,
     )
     if result.get("timed_out"):
         raise GitToolError("Git operation exceeded its 15-second limit")
@@ -53,9 +54,9 @@ def _run(root: Path, args: list[str]) -> dict:
     return result
 
 
-def _pathspec_exclusions() -> list[str]:
+def _pathspec_exclusions(*, exclude_node_modules: bool) -> list[str]:
     # `top,icase,glob` applies the same protected-name policy at every depth.
-    return [
+    exclusions = [
         ":(exclude,top,icase,glob)**/.git",
         ":(exclude,top,icase,glob)**/.git/**",
         ":(exclude,top,icase,glob)**/.env*",
@@ -67,6 +68,10 @@ def _pathspec_exclusions() -> list[str]:
         ":(exclude,top,icase,glob)**/config.local.json",
         ":(exclude,top,icase,glob)**/config.local.json/**",
     ]
+    if exclude_node_modules:
+        exclusions.extend((":(exclude,top,icase,glob)**/node_modules",
+                           ":(exclude,top,icase,glob)**/node_modules/**"))
+    return exclusions
 
 
 def _status_result(stdout: str, truncated: bool) -> dict:
@@ -139,15 +144,15 @@ def _status_result(stdout: str, truncated: bool) -> dict:
     return result
 
 
-def git_status(root: Path) -> dict:
+def git_status(root: Path, *, exclude_node_modules: bool = False) -> dict:
     """Return a structured branch and change summary for a real Git worktree."""
     root = Path(root)
     args = [
         "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all",
         "--ignore-submodules=all", "--no-renames", "--",
-        ".", *_pathspec_exclusions(),
+        ".", *_pathspec_exclusions(exclude_node_modules=exclude_node_modules),
     ]
-    result = _run(root, args)
+    result = _run(root, args, exclude_node_modules=exclude_node_modules)
     return _status_result(result["stdout"], bool(result["truncated"]))
 
 
@@ -165,7 +170,8 @@ def _filter_diff(diff: str) -> str:
     return "".join(visible)
 
 
-def git_diff(root: Path, staged: bool = False, path: str | None = None) -> dict:
+def git_diff(root: Path, staged: bool = False, path: str | None = None, *,
+             exclude_node_modules: bool = False) -> dict:
     """Return a bounded, filtered worktree or index diff."""
     if type(staged) is not bool:
         raise ValueError("staged must be a boolean")
@@ -188,25 +194,25 @@ def git_diff(root: Path, staged: bool = False, path: str | None = None) -> dict:
         # Prefix user input with literal pathspec magic; fixed exclusion magic
         # below still remains active, while wildcard-looking names stay literal.
         args.append(f":(literal){normalized}")
-    args.extend(_pathspec_exclusions())
-    result = _run(Path(root), args)
+    args.extend(_pathspec_exclusions(exclude_node_modules=exclude_node_modules))
+    result = _run(Path(root), args, exclude_node_modules=exclude_node_modules)
     return {"diff": _filter_diff(result["stdout"]), "truncated": bool(result["truncated"])}
 
 
-def git_log(root: Path, limit: int = 10) -> dict:
+def git_log(root: Path, limit: int = 10, *, exclude_node_modules: bool = False) -> dict:
     """Return up to thirty recent commits with fixed fields and no raw metadata."""
     if type(limit) is not int or not 1 <= limit <= 30:
         raise ValueError("limit must be between 1 and 30")
     # `git log` exits nonzero on an unborn branch. The fixed status command
     # distinguishes that normal state without returning Git's raw stderr.
-    status = git_status(root)
+    status = git_status(root, exclude_node_modules=exclude_node_modules)
     if status["oid"] is None and not status["truncated"]:
         return {"commits": [], "truncated": False}
     format_string = "%H%x00%an%x00%aI%x00%s"
     result = _run(Path(root), [
         "log", "-n", str(limit), "--date=iso-strict", "--no-decorate",
         "--no-show-signature", "--no-patch", f"--pretty=format:{format_string}", "-z",
-    ])
+    ], exclude_node_modules=exclude_node_modules)
     tokens = result["stdout"].split("\0")
     if tokens and tokens[-1] == "":
         tokens.pop()

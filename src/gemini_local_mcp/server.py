@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Collection
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Callable, Collection
+from contextlib import asynccontextmanager, contextmanager
 import fcntl
 from functools import partial
 import hashlib
@@ -41,6 +41,8 @@ from .worker import MAX_EDIT_REPLACEMENTS, MAX_FILE_BYTES, PROTECTED_NAMES, part
 MAX_OWNERS = 5
 MAX_PRIVATE_JSON_BYTES = 32 * 1024
 MAX_ALLOWED_CALLBACKS = 12
+WORKSPACE_QUEUE_TIMEOUT_SECONDS = 30
+MAX_WAITING_WORKSPACE_REQUESTS = 16
 OFFICIAL_CALLBACK_HOSTS = frozenset({
     "oauth-redirect.googleusercontent.com",
     "oauth-redirect-sandbox.googleusercontent.com",
@@ -149,12 +151,40 @@ def create_mcp(settings: Settings, provider: AuthProvider, owner_sub: str | Coll
 
 def create_stdio_mcp(settings: Settings) -> FastMCP:
     """File-only stdio uses the client's existing sandbox, without reinitializing it."""
+    if any(grant.exclude_node_modules for grant in settings.workspaces):
+        raise ValueError("exclude_node_modules requires the HTTP sandbox")
     return _create_workspace_server(settings, None, [], file_mode=True)
+
+
+class WorkspaceQueue:
+    """Serialize requests sharing a workspace in this server process."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._waiting = 0
+
+    @asynccontextmanager
+    async def slot(self) -> AsyncIterator[None]:
+        if self._waiting >= MAX_WAITING_WORKSPACE_REQUESTS:
+            raise TimeoutError("Workspace request queue is full; retry shortly")
+        self._waiting += 1
+        try:
+            async with asyncio.timeout(WORKSPACE_QUEUE_TIMEOUT_SECONDS):
+                await self._lock.acquire()
+        except TimeoutError:
+            raise TimeoutError("Workspace request timed out waiting in the queue; retry shortly") from None
+        finally:
+            self._waiting -= 1
+        try:
+            yield
+        finally:
+            self._lock.release()
 
 
 def _create_workspace_server(settings: Settings, provider: AuthProvider | None, middleware: list,
                              *, file_mode: bool = False) -> FastMCP:
     require_external_control_plane(settings)
+    queues = {grant.id: WorkspaceQueue() for grant in settings.workspaces}
     mcp = FastMCP(
         PRODUCT_NAME,
         instructions=(
@@ -180,21 +210,23 @@ def _create_workspace_server(settings: Settings, provider: AuthProvider | None, 
         try:
             grant = settings.workspace(workspace, write=action in {"write", "mkdir", "edit", "delete"})
             parts(path)
-            if file_mode:
-                # This is an explicit filesystem-only implementation, never an
-                # execution fallback. The native client retains its OS sandbox.
-                return await run_file_operation(grant.path, {"action": action, "path": path, **payload})
-            from .sandbox import WORKER_PATH, run_command
+            request = {"action": action, "path": path, **payload}
+            async with queues[grant.id].slot():
+                if file_mode:
+                    # The native client retains its OS sandbox.
+                    return await run_file_operation(grant.path, request)
+                from .sandbox import WORKER_PATH, run_command
 
-            result = await asyncio.to_thread(
-                run_command,
-                grant.path,
-                [sys.executable, "-I", str(WORKER_PATH)],
-                timeout_seconds=15,
-                max_output_bytes=MAX_FILE_BYTES * 8,
-                input_text=json.dumps({"root": str(grant.path), "action": action, "path": path, **payload}),
-                protected_paths=_protected(grant.path),
-            )
+                result = await _run_in_thread(
+                    run_command,
+                    grant.path,
+                    [sys.executable, "-I", str(WORKER_PATH)],
+                    timeout_seconds=15,
+                    max_output_bytes=MAX_FILE_BYTES * 8,
+                    input_text=json.dumps({"root": str(grant.path), **request}),
+                    protected_paths=_protected(grant.path),
+                    exclude_node_modules=grant.exclude_node_modules,
+                )
             return decode_worker_result(result)
         except (OSError, ValueError, RuntimeError) as error:
             raise ToolError("Local operation refused: " + str(error)) from None
@@ -202,7 +234,8 @@ def _create_workspace_server(settings: Settings, provider: AuthProvider | None, 
     @mcp.tool(annotations={"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False})
     async def list_workspaces() -> dict:
         """List the owner's explicitly granted workspace IDs and permissions."""
-        return {"workspaces": [{"id": w.id, "access": w.access, "terminal": w.terminal and not file_mode}
+        return {"workspaces": [{"id": w.id, "access": w.access, "terminal": w.terminal and not file_mode,
+                                **({"exclude_node_modules": True} if w.exclude_node_modules else {})}
                                for w in settings.workspaces]}
 
     @mcp.tool(annotations={"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False})
@@ -302,19 +335,20 @@ def _create_workspace_server(settings: Settings, provider: AuthProvider | None, 
                 raise ValueError("invalid command argument list")
             if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 30:
                 raise ValueError("timeout must be between 1 and 30 seconds")
-            return await asyncio.to_thread(run_command, grant.path, argv,
-                                           timeout_seconds=timeout_seconds,
-                                           protected_paths=_protected(grant.path))
+            async with queues[grant.id].slot():
+                return await _run_in_thread(run_command, grant.path, argv,
+                                            timeout_seconds=timeout_seconds,
+                                            protected_paths=_protected(grant.path))
         except (OSError, ValueError, RuntimeError) as error:
             raise ToolError("Local command refused: " + str(error)) from None
 
     if not file_mode:
         mcp.tool(run_terminal, annotations={"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False})
-        _register_git_tools(mcp, settings)
+        _register_git_tools(mcp, settings, queues)
     return mcp
 
 
-def _register_git_tools(mcp: FastMCP, settings: Settings) -> None:
+def _register_git_tools(mcp: FastMCP, settings: Settings, queues: dict[str, WorkspaceQueue]) -> None:
     from . import git_tools
 
     readonly = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
@@ -322,7 +356,9 @@ def _register_git_tools(mcp: FastMCP, settings: Settings) -> None:
     async def invoke(workspace, operation, **options):
         try:
             grant = settings.workspace(workspace)
-            return await asyncio.to_thread(operation, grant.path, **options)
+            async with queues[grant.id].slot():
+                return await _run_in_thread(operation, grant.path,
+                                            exclude_node_modules=grant.exclude_node_modules, **options)
         except (OSError, ValueError, RuntimeError) as error:
             raise ToolError("Git operation refused: " + str(error)) from None
 
@@ -342,18 +378,16 @@ def _register_git_tools(mcp: FastMCP, settings: Settings) -> None:
         return await invoke(workspace, git_tools.git_log, limit=limit)
 
 
-async def run_file_operation(root: Path, request: dict) -> dict:
-    """Propagate MCP cancellation to the bounded file operation and await cleanup."""
-    from .worker import operate_file_mode
-
-    cancelled = threading.Event()
-    task = asyncio.create_task(asyncio.to_thread(operate_file_mode, root, request, cancel_event=cancelled))
+async def _run_in_thread[T](operation: Callable[..., T], /, *args, cancellation: threading.Event | None = None,
+                            **kwargs) -> T:
+    """Keep the workspace slot through worker cleanup, including on cancellation."""
+    task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
-        cancelled.set()
-        # A thread cannot be killed safely. Keep the root lock until it has
-        # observed cancellation and removed its own unpublished temporary file.
+        if cancellation is not None:
+            cancellation.set()
+        # Don't release the queue slot while the worker still holds the OS lock.
         with anyio.CancelScope(shield=True):
             while not task.done():
                 try:
@@ -367,6 +401,14 @@ async def run_file_operation(root: Path, request: dict) -> dict:
             except (Exception, asyncio.CancelledError):
                 pass
         raise
+
+
+async def run_file_operation(root: Path, request: dict) -> dict:
+    """Propagate MCP cancellation to the bounded file operation and await cleanup."""
+    from .worker import operate_file_mode
+
+    cancelled = threading.Event()
+    return await _run_in_thread(operate_file_mode, root, request, cancel_event=cancelled, cancellation=cancelled)
 
 
 def decode_worker_result(result: dict) -> dict:

@@ -112,6 +112,28 @@ def test_status_handles_chinese_worktree_names(repository):
     assert "中文文件.txt" in paths
 
 
+def test_node_modules_exclusion_preserves_git_reads_without_scanning_dependencies(repository, git_binary, monkeypatch):
+    dependency = repository / "Nested" / "Node_Modules"
+    dependency.mkdir()
+    (dependency / "fixture.txt").write_text("dependency before")
+    _git(git_binary, repository, "add", "Nested/Node_Modules")
+    _git(git_binary, repository, "commit", "-qm", "synthetic dependency commit")
+    (dependency / "fixture.txt").write_text("dependency after")
+    for index in range(20):
+        (dependency / f"{index}.txt").touch()
+    (repository / "visible.txt").write_text("visible after")
+    monkeypatch.setattr(sandbox, "MAX_PREFLIGHT_ENTRIES", 14)
+
+    with pytest.raises(sandbox.SandboxUnavailable, match="entry limit"):
+        git_log(repository, limit=1)
+    log = git_log(repository, limit=1, exclude_node_modules=True)
+    assert log["commits"][0]["subject"] == "synthetic dependency commit"
+    status = git_status(repository, exclude_node_modules=True)
+    assert {entry["path"] for entry in status["changes"]} == {"visible.txt"}
+    assert "visible after" in git_diff(repository, exclude_node_modules=True)["diff"]
+    assert git_diff(repository, path="Nested/Node_Modules/fixture.txt", exclude_node_modules=True)["diff"] == ""
+
+
 def test_git_log_returns_fixed_fields_and_respects_limit(repository):
     log = git_log(repository, limit=1)
     assert len(log["commits"]) == 1

@@ -29,6 +29,7 @@ class Workspace:
     path: Path
     access: str = "read_only"
     terminal: bool = False
+    exclude_node_modules: bool = False
 
 
 @dataclass(frozen=True)
@@ -140,7 +141,8 @@ def parse_settings(data: dict) -> Settings:
         raise ValueError("at least one explicit workspace is required")
     grants: list[Workspace] = []
     for row in data["workspaces"]:
-        if not isinstance(row, dict) or set(row) != {"id", "path", "access", "terminal"}:
+        required = {"id", "path", "access", "terminal"}
+        if not isinstance(row, dict) or not required <= row.keys() <= required | {"exclude_node_modules"}:
             raise ValueError("invalid workspace fields")
         if not isinstance(row["id"], str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", row["id"]):
             raise ValueError("invalid workspace id")
@@ -151,10 +153,17 @@ def parse_settings(data: dict) -> Settings:
             raise ValueError("invalid workspace access")
         if row["terminal"] and row["access"] != "read_write":
             raise ValueError("terminal access requires a read_write workspace")
+        exclude_node_modules = row.get("exclude_node_modules", False)
+        if type(exclude_node_modules) is not bool:
+            raise ValueError("exclude_node_modules must be a boolean")
+        if exclude_node_modules and row["terminal"]:
+            raise ValueError("exclude_node_modules requires terminal access to be disabled")
+        if exclude_node_modules and any(part.casefold() == "node_modules" for part in path.parts):
+            raise ValueError("exclude_node_modules requires a workspace outside node_modules")
         for prior in grants:
             if row["id"] == prior.id or paths_overlap(path, prior.path):
                 raise ValueError("workspace ids must be unique and directories must not overlap")
-        grants.append(Workspace(row["id"], path, row["access"], row["terminal"]))
+        grants.append(Workspace(row["id"], path, row["access"], row["terminal"], exclude_node_modules))
     return Settings(data["host"], data["port"], data["public_url"].rstrip("/"), tuple(grants))
 
 
