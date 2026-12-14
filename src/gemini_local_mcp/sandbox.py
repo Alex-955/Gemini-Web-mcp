@@ -44,7 +44,20 @@ def _require_preflight_time(deadline: float) -> None:
         raise SandboxUnavailable("Workspace preflight exceeded the command deadline")
 
 
-def _check_tree(root: Path, protected: set[Path], deadline: float) -> None:
+def _is_node_modules(name: str) -> bool:
+    # Match exactly the ASCII case variants denied by the Seatbelt rule.
+    return name.isascii() and name.lower() == "node_modules"
+
+
+def _deny_node_modules(root: Path) -> str:
+    return (
+        "(deny file-read* file-write* (require-all (subpath "
+        + json.dumps(str(root), ensure_ascii=False)
+        + ') (regex #"/[Nn][Oo][Dd][Ee]_[Mm][Oo][Dd][Uu][Ll][Ee][Ss](/|$)")))'
+    )
+
+
+def _check_tree(root: Path, protected: set[Path], deadline: float, *, exclude_node_modules: bool = False) -> None:
     device = root.stat().st_dev
     directories = [root]
     entry_count = 0
@@ -59,7 +72,8 @@ def _check_tree(root: Path, protected: set[Path], deadline: float) -> None:
                         f"Workspace preflight exceeds the {MAX_PREFLIGHT_ENTRIES} entry limit"
                     )
                 path = Path(entry.path)
-                if _protected_name(entry.name) or path in protected:
+                if (_protected_name(entry.name) or path in protected
+                        or (exclude_node_modules and _is_node_modules(entry.name))):
                     continue
                 info = entry.stat(follow_symlinks=False)
                 if info.st_dev != device:
@@ -73,7 +87,7 @@ def _check_tree(root: Path, protected: set[Path], deadline: float) -> None:
                     raise SandboxUnavailable("Workspace contains a special file")
 
 
-def _check_git_tree(root: Path, deadline: float) -> None:
+def _check_git_tree(root: Path, deadline: float, *, exclude_node_modules: bool = False) -> None:
     """Preflight visible worktree files without inspecting protected data or .git."""
     device = root.stat().st_dev
     directories = [root]
@@ -90,7 +104,7 @@ def _check_git_tree(root: Path, deadline: float) -> None:
                     )
                 folded = entry.name.casefold()
                 if (folded in {".git", ".venv", ".local", "config.local.json"}
-                        or folded.startswith(".env")):
+                        or folded.startswith(".env") or (exclude_node_modules and _is_node_modules(entry.name))):
                     continue
                 info = entry.stat(follow_symlinks=False)
                 if info.st_dev != device:
@@ -104,7 +118,7 @@ def _check_git_tree(root: Path, deadline: float) -> None:
                     raise SandboxUnavailable("Workspace contains a special file")
 
 
-def _profile(root: Path, protected: set[Path]) -> str:
+def _profile(root: Path, protected: set[Path], exclude_node_modules: bool = False) -> str:
     # Limit runtime exceptions to known system libraries and the trusted Python
     # interpreter. Never grant /System (which includes the user data volume) or
     # an entire Homebrew prefix. The single worker file also supports editable
@@ -190,6 +204,8 @@ def _profile(root: Path, protected: set[Path]) -> str:
     ]
     if protected_rules:
         parts.append("(deny file-read* file-write* " + " ".join(protected_rules) + ")")
+    if exclude_node_modules:
+        parts.append(_deny_node_modules(root))
     return "\n".join(parts)
 
 
@@ -375,7 +391,7 @@ def _homebrew_git_libraries(binary: Path, deadline: float) -> tuple[Path, ...]:
 
 
 def _git_profile(root: Path, binary: Path, git_core: Path,
-                 libraries: tuple[Path, ...]) -> str:
+                 libraries: tuple[Path, ...], *, exclude_node_modules: bool = False) -> str:
     runtime_dirs = {
         Path(p) for p in (
             "/bin", "/usr/bin", "/usr/lib", "/System/Library/dyld",
@@ -409,7 +425,7 @@ def _git_profile(root: Path, binary: Path, git_core: Path,
         r"(/[.]([Ee][Nn][Vv][^/]*|[Vv][Ee][Nn][Vv]|[Ll][Oo][Cc][Aa][Ll])(/|$)"
         r"|/[Cc][Oo][Nn][Ff][Ii][Gg][.][Ll][Oo][Cc][Aa][Ll][.][Jj][Ss][Oo][Nn](/|$))"
     )
-    return "\n".join([
+    rules = [
         "(version 1)", "(deny default)", "(allow process-fork)",
         f"(allow process-exec {expr('literal', binary)})",
         "(allow signal (target same-sandbox))",
@@ -428,11 +444,14 @@ def _git_profile(root: Path, binary: Path, git_core: Path,
         "(deny file-link file-clone)",
         '(deny syscall-unix (syscall-number SYS_setsid) (syscall-number SYS_setpgid)'
         ' (syscall-number SYS_posix_spawn))',
-    ])
+    ]
+    if exclude_node_modules:
+        rules.append(_deny_node_modules(root))
+    return "\n".join(rules)
 
 
 def run_git_command(root: Path, args: list[str], *, timeout_seconds: int = 15,
-                    max_output_bytes: int = 65536) -> dict:
+                    max_output_bytes: int = 65536, exclude_node_modules: bool = False) -> dict:
     """Run one fixed read-only Git operation under its own stricter Seatbelt profile.
 
     Unlike run_command, this entry point never creates scratch space and gives
@@ -472,10 +491,10 @@ def run_git_command(root: Path, args: list[str], *, timeout_seconds: int = 15,
         for forbidden in (metadata / "commondir", metadata / "objects" / "info" / "alternates"):
             if os.path.lexists(forbidden):
                 raise SandboxUnavailable("External Git metadata references are not supported")
-        _check_git_tree(root, deadline)
+        _check_git_tree(root, deadline, exclude_node_modules=exclude_node_modules)
         binary, git_core, libraries = _trusted_git_binary(deadline)
         _require_preflight_time(deadline)
-        profile = _git_profile(root, binary, git_core, libraries)
+        profile = _git_profile(root, binary, git_core, libraries, exclude_node_modules=exclude_node_modules)
         env = {
             "HOME": "/dev/null", "PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C",
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -511,7 +530,7 @@ def run_git_command(root: Path, args: list[str], *, timeout_seconds: int = 15,
 
 def run_command(root: Path, argv: list[str], *, timeout_seconds: int = 15,
                 max_output_bytes: int = 16384, input_text: str | None = None,
-                protected_paths: tuple[Path, ...] = ()) -> dict:
+                protected_paths: tuple[Path, ...] = (), exclude_node_modules: bool = False) -> dict:
     """Execute argv on this Mac with a sanitized environment and bounded output.
 
     root is an already-authorized, canonical directory. protected_paths may be
@@ -531,6 +550,10 @@ def run_command(root: Path, argv: list[str], *, timeout_seconds: int = 15,
         raise SandboxUnavailable("Workspace must be a canonical directory")
     if not argv or not isinstance(argv[0], str) or not argv[0] or argv[0].startswith("-") or any(not isinstance(arg, str) or "\0" in arg for arg in argv):
         raise ValueError("Command requires an argv list of strings")
+    if exclude_node_modules and argv != [sys.executable, "-I", str(WORKER_PATH)]:
+        # The fixed worker opens every directory component without following
+        # symlinks. Arbitrary commands may create through a symlink alias.
+        raise SandboxUnavailable("The node_modules exclusion requires the fixed file worker")
     if not 0 < timeout_seconds <= 120 or not 0 <= max_output_bytes <= 2**21:
         raise ValueError("Invalid timeout or output limit")
     deadline = start + timeout_seconds
@@ -553,9 +576,9 @@ def run_command(root: Path, argv: list[str], *, timeout_seconds: int = 15,
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise SandboxUnavailable("Workspace has an active command") from exc
-        _check_tree(root, protected, deadline)
+        _check_tree(root, protected, deadline, exclude_node_modules=exclude_node_modules)
         _require_preflight_time(deadline)
-        profile = _profile(root, protected)
+        profile = _profile(root, protected, exclude_node_modules)
         _require_preflight_time(deadline)
         scratch = tempfile.mkdtemp(dir=root, prefix=".gemini-run-")
         env = {

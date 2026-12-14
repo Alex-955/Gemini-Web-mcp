@@ -96,6 +96,18 @@ def test_update_can_explicitly_enable_terminal_for_read_write_workspace(tmp_path
     assert read_config(config)["workspaces"][0]["access"] == "read_write"
 
 
+def test_update_can_toggle_node_modules_exclusion_without_changing_access(tmp_path, capsys):
+    _, config, auth, state, _, _ = private_runtime(tmp_path, terminal=False)
+    original = read_config(config)
+    assert cli(config, auth, state, "update", "project", "--exclude-node-modules") == 0
+    assert json.loads(capsys.readouterr().out)["workspaces"][0]["exclude_node_modules"] is True
+    assert read_config(config)["workspaces"][0]["exclude_node_modules"] is True
+    assert cli(config, auth, state, "update", "project", "--terminal") == 2
+    assert read_config(config)["workspaces"][0]["terminal"] is False
+    assert cli(config, auth, state, "update", "project", "--no-exclude-node-modules") == 0
+    assert read_config(config) == original
+
+
 def test_remove_last_workspace_is_refused_and_remove_existing_succeeds(tmp_path, capsys):
     _, config, auth, state, _, grants = private_runtime(tmp_path)
     original = config.read_bytes()

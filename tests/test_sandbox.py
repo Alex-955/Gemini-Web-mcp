@@ -189,6 +189,12 @@ def test_preflight_entry_cap_counts_hidden_names(workspace, monkeypatch):
     assert not (workspace / "launched").exists()
 
 
+def test_node_modules_exclusion_cannot_launch_arbitrary_commands(workspace):
+    with pytest.raises(SandboxUnavailable, match="fixed file worker"):
+        run_command(workspace, ["/usr/bin/touch", "new.txt"], exclude_node_modules=True)
+    assert not (workspace / "new.txt").exists()
+
+
 def test_execution_uses_only_budget_remaining_after_profile(workspace, monkeypatch):
     from types import SimpleNamespace
     from gemini_local_mcp import sandbox

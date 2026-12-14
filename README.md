@@ -86,6 +86,8 @@ workspace="$HOME/.local/share/gemini-web-mcp/remote/workspace"
 
 `list` 查看白名单，`status` 查看回环监听及隧道状态。新增默认只读。改动后运行 `reload`，也可给 `add`、`update`、`remove` 加 `--reload`，以重载已核验的 HTTP 服务。所有已授权账号共用同一份工作区白名单，配置必须至少保留一个工作区。
 
+关闭终端的 JavaScript 工作区可用 `"$workspace" update reference --exclude-node-modules` 排除各层的 `node_modules`。预检会跳过这些子树，HTTP 文件和 Git 工具也会阻止访问。`--no-exclude-node-modules` 恢复原行为。
+
 ## 安全设计
 
 - 拒绝整个主目录、系统和凭证目录、符号链接根、重叠工作区，以及与控制面双向重叠的目录。运行副本、配置、凭据和 OAuth 状态在工作区之外。

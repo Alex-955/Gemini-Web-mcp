@@ -86,6 +86,8 @@ workspace="$HOME/.local/share/gemini-web-mcp/remote/workspace"
 
 `list` shows grants. `status` shows the loopback listener and tunnel status. New grants are read-only by default. Apply changes with `reload` or pass `--reload` to `add`, `update`, or `remove` to reload a verified HTTP service. All authorized accounts share the workspace list, which must retain at least one grant.
 
+For a JavaScript workspace with terminal access disabled, run `"$workspace" update reference --exclude-node-modules` to exclude `node_modules` at every depth. Preflight skips those subtrees, and the HTTP file and Git tools block access there. Use `--no-exclude-node-modules` to restore the default behavior.
+
 ## Security design
 
 - Home roots, system and credential directories, symbolic-link roots, overlapping grants, and either direction of control-plane overlap are rejected. The runtime, configuration, credentials, and OAuth state stay outside all grants.

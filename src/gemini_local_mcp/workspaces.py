@@ -775,7 +775,8 @@ def _reload(context: RuntimeContext) -> str:
 
 
 def _workspace_rows(settings: Settings) -> list[dict]:
-    return [{"id": w.id, "path": str(w.path), "access": w.access, "terminal": w.terminal}
+    return [{"id": w.id, "path": str(w.path), "access": w.access, "terminal": w.terminal,
+             **({"exclude_node_modules": True} if w.exclude_node_modules else {})}
             for w in settings.workspaces]
 
 
@@ -812,7 +813,10 @@ def _mutate(context: RuntimeContext, args: argparse.Namespace) -> dict:
             raise WorkspaceError("workspace id already exists")
         if any(paths_overlap(path, Path(row["path"])) for row in rows):
             raise WorkspaceError("workspace overlaps an existing grant")
-        rows.append({"id": args.id, "path": str(path), "access": args.access, "terminal": args.terminal})
+        row = {"id": args.id, "path": str(path), "access": args.access, "terminal": args.terminal}
+        if args.exclude_node_modules:
+            row["exclude_node_modules"] = True
+        rows.append(row)
     elif command == "update":
         matches = [row for row in rows if row["id"] == args.id]
         if not matches:
@@ -824,6 +828,10 @@ def _mutate(context: RuntimeContext, args: argparse.Namespace) -> dict:
         next_terminal = row["terminal"] if args.terminal is None else args.terminal
         row["access"] = next_access
         row["terminal"] = next_terminal
+        if args.exclude_node_modules is True:
+            row["exclude_node_modules"] = True
+        elif args.exclude_node_modules is False:
+            row.pop("exclude_node_modules", None)
     elif command == "remove":
         if len(rows) == 1:
             raise WorkspaceError("cannot remove the last workspace")
@@ -839,9 +847,7 @@ def _mutate(context: RuntimeContext, args: argparse.Namespace) -> dict:
 
 
 def _emit_result(command: str, settings: Settings, reload_state: str | None = None) -> None:
-    result = {"ok": True, "command": command,
-              "workspaces": [{"id": w.id, "path": str(w.path), "access": w.access,
-                              "terminal": w.terminal} for w in settings.workspaces]}
+    result = {"ok": True, "command": command, "workspaces": _workspace_rows(settings)}
     if reload_state is not None:
         result["reload"] = reload_state
     print(json.dumps(result, ensure_ascii=False))
@@ -860,6 +866,8 @@ def _build_parser() -> argparse.ArgumentParser:
     add.add_argument("--id", required=True)
     add.add_argument("--access", choices=("read_only", "read_write"), default="read_only")
     add.add_argument("--terminal", action="store_true", help="enable terminal only for read_write access")
+    add.add_argument("--exclude-node-modules", action="store_true",
+                     help="deny access to node_modules directories")
     add.add_argument("--reload", action="store_true", help="reload a verified manual HTTP service")
     update = subparsers.add_parser("update", help="change permissions for one workspace")
     update.add_argument("id")
@@ -868,6 +876,8 @@ def _build_parser() -> argparse.ArgumentParser:
     terminal.add_argument("--terminal", dest="terminal", action="store_const", const=True)
     terminal.add_argument("--no-terminal", dest="terminal", action="store_const", const=False)
     update.set_defaults(terminal=None)
+    update.add_argument("--exclude-node-modules", action=argparse.BooleanOptionalAction,
+                        help="enable or disable the node_modules exclusion")
     update.add_argument("--reload", action="store_true", help="reload a verified manual HTTP service")
     remove = subparsers.add_parser("remove", help="remove one workspace")
     remove.add_argument("id")
@@ -893,9 +903,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         with _config_lock(root):
             context = _context(config, args.auth_file, args.state_directory)
             if args.command == "list":
-                print(json.dumps({"workspaces": [
-                    {"id": w.id, "path": str(w.path), "access": w.access, "terminal": w.terminal}
-                    for w in context.settings.workspaces]}, ensure_ascii=False))
+                print(json.dumps({"workspaces": _workspace_rows(context.settings)}, ensure_ascii=False))
                 return 0
             if args.command == "reload":
                 status = _reload(context)

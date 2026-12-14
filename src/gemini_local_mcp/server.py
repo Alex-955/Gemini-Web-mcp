@@ -149,6 +149,8 @@ def create_mcp(settings: Settings, provider: AuthProvider, owner_sub: str | Coll
 
 def create_stdio_mcp(settings: Settings) -> FastMCP:
     """File-only stdio uses the client's existing sandbox, without reinitializing it."""
+    if any(grant.exclude_node_modules for grant in settings.workspaces):
+        raise ValueError("exclude_node_modules requires the HTTP sandbox")
     return _create_workspace_server(settings, None, [], file_mode=True)
 
 
@@ -194,6 +196,7 @@ def _create_workspace_server(settings: Settings, provider: AuthProvider | None, 
                 max_output_bytes=MAX_FILE_BYTES * 8,
                 input_text=json.dumps({"root": str(grant.path), "action": action, "path": path, **payload}),
                 protected_paths=_protected(grant.path),
+                exclude_node_modules=grant.exclude_node_modules,
             )
             return decode_worker_result(result)
         except (OSError, ValueError, RuntimeError) as error:
@@ -202,7 +205,8 @@ def _create_workspace_server(settings: Settings, provider: AuthProvider | None, 
     @mcp.tool(annotations={"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False})
     async def list_workspaces() -> dict:
         """List the owner's explicitly granted workspace IDs and permissions."""
-        return {"workspaces": [{"id": w.id, "access": w.access, "terminal": w.terminal and not file_mode}
+        return {"workspaces": [{"id": w.id, "access": w.access, "terminal": w.terminal and not file_mode,
+                                **({"exclude_node_modules": True} if w.exclude_node_modules else {})}
                                for w in settings.workspaces]}
 
     @mcp.tool(annotations={"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False})
@@ -322,7 +326,8 @@ def _register_git_tools(mcp: FastMCP, settings: Settings) -> None:
     async def invoke(workspace, operation, **options):
         try:
             grant = settings.workspace(workspace)
-            return await asyncio.to_thread(operation, grant.path, **options)
+            return await asyncio.to_thread(operation, grant.path,
+                                           exclude_node_modules=grant.exclude_node_modules, **options)
         except (OSError, ValueError, RuntimeError) as error:
             raise ToolError("Git operation refused: " + str(error)) from None
 

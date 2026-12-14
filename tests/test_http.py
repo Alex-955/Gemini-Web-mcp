@@ -232,3 +232,42 @@ async def test_new_tools_over_real_loopback_with_temporary_git_repository(tmp_pa
         assert blocked["exit_code"] != 0
         assert await call("delete_file", path="work.txt", expected_sha256=edited["sha256"]) == {"deleted": True}
         assert not (tmp_path / "work.txt").exists()
+
+
+async def test_excluded_dependencies_do_not_exhaust_preflight_or_become_accessible(tmp_path, monkeypatch):
+    from gemini_local_mcp import sandbox
+
+    dependency = tmp_path / "node_modules"
+    dependency.mkdir()
+    nested = tmp_path / "app" / "Node_Modules"
+    nested.mkdir(parents=True)
+    for directory in (dependency, nested):
+        for index in range(10):
+            (directory / f"{index}.txt").write_text("synthetic dependency")
+    (tmp_path / "alias").symlink_to(dependency, target_is_directory=True)
+    (tmp_path / "package.json").write_text("{}")
+    monkeypatch.setattr(sandbox, "MAX_PREFLIGHT_ENTRIES", 6)
+    grant = {"id": "project", "path": str(tmp_path), "access": "read_write", "terminal": False}
+    config = {"host": "127.0.0.1", "port": 18792, "public_url": "https://validation.example.invalid",
+              "workspaces": [grant]}
+
+    async def call(client, key, name, **arguments):
+        return await rpc(client, signed(key), "tools/call", {
+            "name": name, "arguments": {"workspace": "project", **arguments},
+        })
+
+    async with serve(parse_settings(config)) as (client, key):
+        result = await call(client, key, "read_file", path="package.json")
+        assert "entry limit" in json.dumps(result.json())
+
+    grant["exclude_node_modules"] = True
+    async with serve(parse_settings(config)) as (client, key):
+        assert tool_value(await call(client, key, "read_file", path="package.json"))["text"] == "{}"
+        for path in ("node_modules/0.txt", "app/Node_Modules/0.txt", "alias/0.txt"):
+            result = await call(client, key, "read_file", path=path)
+            assert result.json()["result"]["isError"]
+            assert "synthetic dependency" not in json.dumps(result.json())
+        for path in ("node_modules/new.txt", "app/Node_Modules/new.txt", "alias/new.txt"):
+            result = await call(client, key, "write_file", path=path, text="blocked")
+            assert result.json()["result"]["isError"] and not (tmp_path / path).exists()
+        assert tool_value(await call(client, key, "write_file", path="draft.txt", text="allowed"))["created"]
